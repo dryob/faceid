@@ -543,7 +543,11 @@ class EventProcessor:
 
     def _process_clip(self, eid: str):
         st = self.events.get(eid)
-        if st is None or st["done"]:
+        if st is None:
+            return
+        st["clip_tried"] = True
+        st.pop("clip_retry_after", None)
+        if st["done"]:
             return
         t0 = time.time()
         stats: dict = {}
@@ -560,7 +564,6 @@ class EventProcessor:
             tries = st.get("clip_retries", 0) + 1
             st["clip_retries"] = tries
             if tries <= self.clip_retries_max:
-                st["clip_tried"] = False               # erneut einreihen erlauben
                 st["clip_retry_after"] = time.time() + self.clip_retry_secs
                 log.info("event %s (%s): recording not ready yet, retry %d/%d in %ds",
                          eid, st["camera"], tries, self.clip_retries_max,
@@ -593,25 +596,32 @@ class EventProcessor:
                     continue
                 if now - st["last_try"] < self.retry_secs + 1 and not expired:
                     continue  # letzter Versuch evtl. noch in der Queue
-                # Snapshot hat nichts gefunden -> in der Aufnahme nachsehen, bevor das
-                # Ereignis verworfen wird. Erst hier, weil der Clip erst am Ende steht.
-                if (self.clip_fallback and st["best_person"] is None
-                        and st["best_unknown"] is None and not st.get("clip_tried")
-                        and now >= st.get("clip_retry_after", 0)
-                        and self._clip_wanted(st["camera"])):
-                    st["clip_tried"] = True
-                    try:
-                        self.clip_queue.put_nowait(eid)
-                        st["clip_pending"] = True
-                        st["clip_since"] = now
-                        continue
-                    except queue.Full:
-                        log.info("event %s: clip queue full, skipping the recording scan", eid)
                 if st.get("clip_pending"):
                     if now - st.get("clip_since", now) < 300:
                         continue      # laeuft noch
                     log.warning("event %s: recording scan did not finish, closing anyway", eid)
                     st["clip_pending"] = False
+                elif (self.clip_fallback and st["best_person"] is None
+                      and st["best_unknown"] is None
+                      and (not st.get("clip_tried") or "clip_retry_after" in st)
+                      and self._clip_wanted(st["camera"])):
+                    # The deadline marks a waiting retry until the worker takes it.
+                    if now < st.get("clip_retry_after", 0):
+                        continue
+                    # The worker can finish before put_nowait returns.
+                    st.update(clip_pending=True, clip_since=now)
+                    try:
+                        self.clip_queue.put_nowait(eid)
+                    except queue.Full:
+                        st["clip_pending"] = False
+                        if "clip_retry_after" in st and not expired:
+                            continue  # No scan took place. Try the queue next cycle.
+                        log.info("event %s: clip queue full, skipping the recording scan", eid)
+                    except Exception:
+                        st["clip_pending"] = False
+                        raise
+                    else:
+                        continue
                 if st["best_person"] is None and st["best_unknown"] is not None:
                     u = st["best_unknown"]
                     crop, emb, full = u["crop"], u["emb"], u.get("full")

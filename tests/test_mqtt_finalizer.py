@@ -11,28 +11,32 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 
-def load_listener():
-    # Load only the source under test, without importing the application or any
-    # transport, image, engine or storage implementation.
+def load_listener(root="."):
+    # Exercise the real frame counter without any transport, media or storage I/O.
     modules = {name: ModuleType(name) for name in (
-        "paho", "paho.mqtt", "paho.mqtt.client", "requests",
-        "fixture", "fixture.engine", "fixture.hires", "fixture.nas_io",
+        "paho", "paho.mqtt", "paho.mqtt.client", "requests", "cv2", "numpy",
+        "fixture", "fixture.engine", "fixture.nas_io",
     )}
     modules["paho"].mqtt = modules["paho.mqtt"]
     mqtt = modules["paho.mqtt"].client = modules["paho.mqtt.client"]
     mqtt.MQTT_ERR_SUCCESS, mqtt.MQTT_ERR_NO_CONN, mqtt.MQTT_ERR_QUEUE_SIZE = 0, 4, 15
     engine = modules["fixture.engine"]
     engine.FaceEngine = engine.crop_face = engine.reject_reason = None
-    hires = modules["fixture.hires"]
-    hires.find_face_in_clip = hires.upgrade_face = None
     nas = modules["fixture.nas_io"]
     nas.mkdir_pinned = nas.atomic_write_text_pinned = None
-    source = Path(__file__).resolve().parents[1] / "app" / "mqtt_listener.py"
-    spec = importlib.util.spec_from_file_location("fixture.mqtt_listener", source)
-    listener = importlib.util.module_from_spec(spec)
+    source = Path(__file__).resolve().parents[1] / root / "app"
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location(f"fixture.{name}", source / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
     with patch.dict(sys.modules, modules):
-        spec.loader.exec_module(listener)
-    return listener
+        hires = sys.modules["fixture.hires"] = load("hires")
+        hires._clip_frames = lambda frigate, eid, limit, **kw: frigate.frames(eid)
+        hires.upgrade_face = None
+        return load("mqtt_listener")
 
 
 class StopLoop(BaseException):
@@ -46,9 +50,11 @@ def ended(camera="cam-a"):
                                   guess=None, guess_score=0.1234))
 
 
-class FinalizerTests(unittest.TestCase):
+class ListenerTestCase(unittest.TestCase):
+    root = "."
+
     def setUp(self):
-        self.listener = load_listener()
+        self.listener = load_listener(self.root)
         self.listener.time = SimpleNamespace(time=Mock(return_value=1000))
         self.gallery = Mock()
         self.gallery.persons.return_value = {}
@@ -70,6 +76,148 @@ class FinalizerTests(unittest.TestCase):
         self.assertEqual([call.args for call in clock.sleep.call_args_list],
                          [(5,)] * (count + 1))
 
+    def refresh_at(self, *times):
+        for at in times:
+            self.listener.time.time.return_value = at
+            self.cycles()
+
+
+class ClipRetryTests(ListenerTestCase):
+    def setUp(self):
+        super().setUp()
+        p = self.processor
+        p.events["synthetic-id"] = dict(ended(), best_unknown=None, done=False,
+                                        attempts=1, best_score=0.0)
+        p.engine = Mock()
+        p.engine.faces.return_value = [SimpleNamespace(
+            bbox=(0, 0, 80, 80), det_score=0.9, normed_embedding=object())]
+        self.listener.crop_face = Mock()
+        self.gallery.match.return_value = ("match", "Synthetic", 0.8)
+        self.gallery.match_ignored.return_value = 0.0
+        self.gallery.person_uuid.return_value = "opaque"
+        p.frigate = Mock()
+        self.scans = []
+
+        def frames(eid):
+            self.scans.append((eid, self.listener.time.time()))
+            return [] if len(self.scans) == 1 else [object()]
+
+        p.frigate.frames.side_effect = frames
+
+    def run_worker(self):
+        jobs = self.processor.clip_queue
+        self.assertEqual(jobs.qsize(), 1)
+        with patch.object(jobs, "get", side_effect=[jobs.get_nowait(), StopLoop]):
+            with self.assertRaises(StopLoop):
+                self.processor._clip_worker()
+
+    def test_wait_then_retry_once_and_publish_once(self):
+        p = self.processor
+        self.refresh_at(1000)
+        self.run_worker()
+        self.refresh_at(1005)
+        self.assertIn("synthetic-id", p.events)
+        self.assertTrue(p.clip_queue.empty())
+        self.assertFalse(p.recent)
+        self.refresh_at(1010, 1010)  # A second pass must not queue a duplicate.
+        self.run_worker()
+        self.refresh_at(1015, 1020)
+        self.assertEqual(self.scans, [("synthetic-id", 1000), ("synthetic-id", 1010)])
+        self.assertFalse(p.events)
+        self.assertTrue(p.clip_queue.empty())
+        self.assertEqual([r["person"] for r in p.recent], ["Synthetic"])
+        sent = [c for c in p.client.publish.call_args_list if c.args[0] == "faceid/event"]
+        self.assertEqual(len(sent), 1)
+        if self.root == ".":
+            p.ha_publisher.publish.assert_called_once_with(json.loads(sent[0].args[1]))
+        p.history.add.assert_called_once()
+
+    def test_zero_frames_exhaust_only_the_configured_retries(self):
+        p = self.processor
+        p.frigate.frames.side_effect = None
+        p.frigate.frames.return_value = []
+        for at in (1000, 1010, 1020, 1030):
+            self.refresh_at(at)
+            self.run_worker()
+            self.refresh_at(at + 5)
+            self.assertTrue(p.clip_queue.empty())
+        self.assertFalse(p.events)
+        self.assertEqual(p.frigate.frames.call_count, 4)
+        self.assertFalse(p.recent)
+
+    def test_readable_clip_without_face_ends_retries(self):
+        p = self.processor
+        p.clip_retry_secs = 12
+        p.engine.faces.return_value = []
+        self.refresh_at(1000)
+        self.run_worker()
+        self.refresh_at(1005, 1010)
+        self.assertTrue(p.clip_queue.empty())
+        self.refresh_at(1015)
+        self.run_worker()
+        self.refresh_at(1020, 1035)
+        self.assertFalse(p.events)
+        self.assertTrue(p.clip_queue.empty())
+        self.assertFalse(p.recent)
+        p.engine.faces.assert_called_once()
+
+    def test_full_queue_does_not_consume_a_due_retry(self):
+        p = self.processor
+        p.clip_retries_max = 1
+        self.refresh_at(1000)
+        self.run_worker()
+        with patch.object(p.clip_queue, "put_nowait", side_effect=queue.Full):
+            self.refresh_at(1010)
+        self.assertIn("synthetic-id", p.events)
+        self.refresh_at(1015)
+        self.run_worker()
+        self.refresh_at(1020)
+        self.assertEqual(self.scans, [("synthetic-id", 1000), ("synthetic-id", 1015)])
+        self.assertFalse(p.events)
+
+    def test_full_queue_stops_deferring_an_expired_retry(self):
+        p = self.processor
+        p.events["synthetic-id"]["created"] = 1010 - 600
+        self.refresh_at(1000)
+        self.run_worker()
+        with patch.object(p.clip_queue, "put_nowait", side_effect=queue.Full):
+            self.refresh_at(1010)
+            self.assertIn("synthetic-id", p.events)
+            self.refresh_at(1015)
+        self.assertFalse(p.events)
+        p.frigate.frames.assert_called_once()
+
+    def test_pending_timeout_starts_when_the_retry_is_queued(self):
+        p = self.processor
+        self.refresh_at(1000)
+        self.run_worker()
+        self.refresh_at(1005, 1010, 1305)
+        self.assertIn("synthetic-id", p.events)
+        with self.assertLogs(self.listener.log, logging.WARNING):
+            self.refresh_at(1310)
+        self.assertFalse(p.events)
+        self.run_worker()  # A late dequeue cannot publish a result.
+        p.frigate.frames.assert_called_once()
+        self.assertFalse(p.recent)
+
+    def test_worker_may_finish_before_enqueue_returns(self):
+        p = self.processor
+
+        def enqueue(eid):
+            p.clip_queue.put(eid)
+            self.run_worker()
+
+        with patch.object(p.clip_queue, "put_nowait", side_effect=enqueue):
+            self.refresh_at(1000, 1005, 1010, 1015)
+        self.assertEqual(self.scans, [("synthetic-id", 1000), ("synthetic-id", 1010)])
+        self.assertFalse(p.events)
+
+
+class AddonClipRetryTests(ClipRetryTests):
+    root = "faceid-addon"
+
+
+class FinalizerTests(ListenerTestCase):
     def assert_private(self, logs):
         for record in logs.records:
             self.assertIsNone(record.exc_info)
@@ -81,11 +229,6 @@ class FinalizerTests(unittest.TestCase):
         self.processor._publish_recognition(
             f"synthetic-{at}", {"camera": "cam-a", "observation_time": at},
             "unknown", 0.0, anonymous_person_uuid=uuid)
-
-    def refresh_at(self, *times):
-        for at in times:
-            self.listener.time.time.return_value = at
-            self.cycles()
 
     def fail_recent_at(self, at):
         attempts = []
