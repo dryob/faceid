@@ -8,7 +8,7 @@ import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 def load_listener():
@@ -75,6 +75,94 @@ class FinalizerTests(unittest.TestCase):
             self.assertIsNone(record.exc_info)
             self.assertNotIn("synthetic-id", record.getMessage())
             self.assertNotIn("synthetic-detail", record.getMessage())
+
+    def observe(self, at, uuid):
+        self.listener.time.time.return_value = at
+        self.processor._publish_recognition(
+            f"synthetic-{at}", {"camera": "cam-a", "observation_time": at},
+            "unknown", 0.0, anonymous_person_uuid=uuid)
+
+    def refresh_at(self, *times):
+        for at in times:
+            self.listener.time.time.return_value = at
+            self.cycles()
+
+    def fail_recent_at(self, at):
+        attempts = []
+
+        def publish(topic, payload, *, retain):
+            if topic != "faceid/cam-a/recent":
+                return True
+            now = self.listener.time.time.return_value
+            attempts.append((now, payload, retain))
+            return now != at
+
+        self.processor.ha_publisher.publish_topic.side_effect = publish
+        return attempts
+
+    def assert_observations(self, observations):
+        p = self.processor
+        expected = [dict(anonymous_person_uuid=uuid, camera="cam-a", last_seen=at)
+                    for at, uuid in observations]
+        events = [json.loads(c.args[1]) for c in p.client.publish.call_args_list
+                  if c.args[0] == "faceid/event"]
+        self.assertEqual(events, expected)
+        self.assertEqual(p.ha_publisher.publish.call_args_list, [call(o) for o in expected])
+        for topic in ("faceid/cam-a/person", "faceid/cam-a/attributes"):
+            local = [(json.loads(c.args[1]), c.kwargs) for c in p.client.publish.call_args_list
+                     if c.args[0] == topic]
+            self.assertEqual(local, [(o, {"retain": True}) for o in expected])
+            forwarded = [c for c in p.ha_publisher.publish_topic.call_args_list
+                         if c.args[0] == topic]
+            self.assertEqual(forwarded, [call(topic, o, retain=True) for o in expected])
+
+    def test_recent_off_retries_after_both_windows_expire(self):
+        p = self.processor
+        observations = ((1000, "opaque-a"), (1050, "opaque-b"))
+        for observation in observations:
+            self.observe(*observation)
+        self.refresh_at(1170)
+        self.assertEqual(p.present["cam-a"], {"opaque-b": 1050})
+        self.refresh_at(1171)
+        self.assertEqual(p.present["cam-a"], {})
+        self.refresh_at(1301, 1350)
+        self.assertEqual(p.recent_seen["cam-a"], {"opaque-b": 1050})
+        self.assertTrue(p._last_recent["cam-a"])
+
+        attempts = self.fail_recent_at(1351)
+        self.refresh_at(1351)
+        self.assertTrue(p._last_recent["cam-a"])
+        self.refresh_at(1356, 1361)
+        self.assertEqual(attempts, [(1351, "OFF", True), (1356, "OFF", True)])
+        self.assertFalse(p._last_recent["cam-a"])
+        self.assert_observations(observations)
+
+    def test_recent_on_retries_without_replaying_the_observation(self):
+        p = self.processor
+        self.listener.time.time.return_value = 995
+        p._publish_presence("cam-a")
+        attempts = self.fail_recent_at(1000)
+        self.observe(1000, "opaque-a")
+        self.assertFalse(p._last_recent["cam-a"])
+        self.refresh_at(1005, 1010)
+        self.assertEqual(attempts, [(1000, "ON", True), (1005, "ON", True)])
+        self.assertTrue(p._last_recent["cam-a"])
+        self.assert_observations(((1000, "opaque-a"),))
+
+    def test_recent_off_retries_while_disconnected_and_recovers_on_reconnect(self):
+        p = self.processor
+        self.observe(1000, "opaque-a")
+        attempts = self.fail_recent_at(1005)
+        p.client.is_connected.return_value = False
+        self.refresh_at(1005)
+        self.assertTrue(p._last_recent["cam-a"])
+        self.refresh_at(1010, 1015)
+        self.assertFalse(p._last_recent["cam-a"])
+        p.client.is_connected.return_value = True
+        self.refresh_at(1020, 1025)
+        self.assertEqual(attempts, [(1005, "OFF", True), (1010, "OFF", True),
+                                    (1020, "ON", True)])
+        self.assert_observations(((1000, "opaque-a"),))
 
     def test_publishers_and_cameras_are_isolated_within_each_cycle(self):
         p = self.processor

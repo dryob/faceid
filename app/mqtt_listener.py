@@ -1094,36 +1094,33 @@ class EventProcessor:
         return time.time()
 
     def _publish_presence(self, cam: str, last: dict | None = None):
-        """Sensor-State = alle im Fenster gesehenen Personen ('Christian, Juli' / 'niemand')."""
+        """Retain the last anonymous observation and refresh the camera's recent flag."""
         now = time.time()
         if not self._presence_is_healthy():
             # Never publish a presence assertion based solely on retained,
             # restart-restored last_seen data while the producer is offline.
-            self._last_presence[cam] = []
-            self._last_recent[cam] = False
-            self._publish_ha_topic(f"{self.prefix}/{cam}/recent", "OFF", retain=True)
-            return
-        pres = self.present.setdefault(cam, {})
-        for n, ts in list(pres.items()):
-            if now - ts > self.presence_window:
-                pres.pop(n)
-        recent_seen = self.recent_seen.setdefault(cam, {})
-        for n, ts in list(recent_seen.items()):
-            if now - ts > self.recent_face_window:
-                recent_seen.pop(n)
-        uuids = [n for n, _ in sorted(pres.items(), key=lambda kv: -kv[1])]
-        recent = bool(recent_seen)
+            uuids = []
+            recent = False
+            last = None
+        else:
+            pres = self.present.setdefault(cam, {})
+            for n, ts in list(pres.items()):
+                if now - ts > self.presence_window:
+                    pres.pop(n)
+            recent_seen = self.recent_seen.setdefault(cam, {})
+            for n, ts in list(recent_seen.items()):
+                if now - ts > self.recent_face_window:
+                    recent_seen.pop(n)
+            uuids = [n for n, _ in sorted(pres.items(), key=lambda kv: -kv[1])]
+            recent = bool(recent_seen)
         if last:
             self._last_event[cam] = last
         if (uuids == self._last_presence.get(cam)
                 and recent == self._last_recent.get(cam)
                 and last is None):
             return  # nichts geändert -> retained Topic nicht neu beschreiben
-        self._last_presence[cam] = uuids
-        self._last_recent[cam] = recent
         if self.client and last:
-            # HA's sensor state and attributes use the same four-field allowlist;
-            # no presence list, score, source event or display name is emitted.
+            # Only a new observation replaces the retained anonymous payload.
             self.client.publish(f"{self.prefix}/{cam}/person",
                                 json.dumps(last, ensure_ascii=False), retain=True)
             self.client.publish(f"{self.prefix}/{cam}/attributes",
@@ -1131,8 +1128,11 @@ class EventProcessor:
         if last:
             self._publish_ha_topic(f"{self.prefix}/{cam}/person", last, retain=True)
             self._publish_ha_topic(f"{self.prefix}/{cam}/attributes", last, retain=True)
-        self._publish_ha_topic(f"{self.prefix}/{cam}/recent",
-                               "ON" if recent else "OFF", retain=True)
+        # Leave failed transitions pending for the next cycle, which has no observation.
+        if self._publish_ha_topic(f"{self.prefix}/{cam}/recent",
+                                  "ON" if recent else "OFF", retain=True):
+            self._last_presence[cam] = uuids
+            self._last_recent[cam] = recent
 
     def _publish_health_heartbeat(self, *, now: float | None = None,
                                   force: bool = False) -> bool:
