@@ -1,11 +1,8 @@
-# FaceID as a container — for Home Assistant Container/Core, or any Docker host.
+# Standalone FaceID requires an external NAS writer and two existing NAS mounts.
 #
-#   1. cp docs/example-config.yaml config.yaml
-#   2. edit config.yaml: Frigate URL, MQTT host + credentials, camera names
-#   3. docker compose up -d
-#
-# First start downloads the InsightFace model pack (~300 MB) into the data volume.
-# Then open http://<host>:8600
+# Prepare ./config.yaml from docs/example-config.yaml for Frigate, MQTT and cameras.
+# Supply the writer URL and token at runtime. Both NAS roots must already pass
+# the storage guard. InsightFace caches its model pack (~300 MB) on the model mount.
 services:
   faceid:
     build: .
@@ -15,16 +12,29 @@ services:
     restart: unless-stopped
     ports:
       - "8600:8600"
+    environment:
+      FACEID_NAS_WRITER_URL: "${FACEID_NAS_WRITER_URL}"
+      FACEID_NAS_WRITER_TOKEN: "${FACEID_NAS_WRITER_TOKEN}"
+      FACEID_NAS_WRITER_ROOT: /app/data
+      FACEID_MODEL: /app/model
+      INSIGHTFACE_ROOT: /app/model
     volumes:
-      # Your configuration. Read at startup; the Settings tab writes to data/ instead,
-      # so this file stays yours.
-      - ./config.yaml:/opt/faceid/config.yaml:ro
-      # Gallery, review queue, settings, backups and the model pack. Back this up —
-      # it is the one part that cannot be recreated.
-      - faceid-data:/opt/faceid/data
+      - type: bind
+        source: ./config.yaml
+        target: /app/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${FACEID_DATA_MOUNT:?Set the existing NAS data mount path}"
+        target: /app/data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${FACEID_MODEL_MOUNT:?Set the existing NAS model mount path}"
+        target: /app/model
+        bind:
+          create_host_path: false
     # Recognition is CPU-only and needs AVX; any host CPU from the last decade has it.
     # Uncomment to keep FaceID from competing with other services for cores:
     # cpus: 2.0
-
-volumes:
-  faceid-data:

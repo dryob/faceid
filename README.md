@@ -180,7 +180,28 @@ provide the writer service and both mounts. **There is no local-disk fallback.**
   the model cache. The cache must reside on the verified model mount. The
   defaults differ, and the guard does not check the engine's actual cache location.
 
-[app/main.py](app/main.py) runs [the storage guard](faceid_nas_guard.py) before starting. The example service and Compose file do not provision the writer or the required mounts. The root image uses `/app`, but the sample Compose targets `/opt/faceid`; a named local volume is not a NAS mount. The steps below describe Python setup only. Do not start the service until the paths and writer are configured for your deployment.
+[app/main.py](app/main.py) runs [the storage guard](faceid_nas_guard.py) at
+startup and periodically while running. It probes the writer, checks the
+`.camera-face-nas-root` marker on both mounts and tests writing and reading
+back a file in the data root.
+
+**Standalone Compose example.** The root [Dockerfile](Dockerfile) builds the
+app under `/app`. [docker-compose.yml](docker-compose.yml) mounts your
+`./config.yaml` read-only at `/app/config.yaml`. Supply `FACEID_NAS_WRITER_URL`
+and `FACEID_NAS_WRITER_TOKEN` at runtime. The configuration file and credentials
+stay out of the build context and image.
+
+Set these two Compose variables to the absolute paths of the existing NAS
+mounts on the Docker host.
+
+- `FACEID_DATA_MOUNT` binds to `/app/data`. Compose sets `FACEID_NAS_WRITER_ROOT`
+  to this directory, where the app also saves `settings.json`.
+- `FACEID_MODEL_MOUNT` binds to `/app/model`. Compose sets both `FACEID_MODEL`
+  and `INSIGHTFACE_ROOT` to this directory so InsightFace caches models on
+  the mount checked by the guard.
+
+The steps below cover the Python and systemd example only. Configure the
+writer and mounts for that service before starting it.
 
 **1. System packages**
 
