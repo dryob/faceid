@@ -1,0 +1,25 @@
+# Standalone FaceID only. Append this list item to automations.yaml.
+# Use <mqtt_prefix>/event for direct MQTT or ha_event_topic for HA forwarding.
+# Subscribe to the event, never the retained per-camera state.
+- alias: "FaceID anonymous observation preview"
+  mode: queued
+  triggers:
+    - trigger: mqtt
+      topic: faceid/event
+  conditions:
+    - condition: template
+      # Require exactly the anonymous tuple, with finite Unix seconds.
+      value_template: >-
+        {% set obs = trigger.payload_json | default(none) %}
+        {{ obs is mapping and obs | length == 3
+           and obs.anonymous_person_uuid is string and obs.anonymous_person_uuid | trim != ''
+           and obs.camera is string and obs.camera | trim != ''
+           and obs.anonymous_person_uuid not in obs.camera
+           and (obs.last_seen is integer or obs.last_seen is float)
+           and obs.last_seen >= 0 and is_number(obs.last_seen) }}
+  actions:
+    # Local preview only. Keep the UUID and raw payload out of notifications.
+    - variables:
+        preview: >-
+          Face observed on {{ trigger.payload_json.camera }}
+          at Unix time {{ trigger.payload_json.last_seen }}.
