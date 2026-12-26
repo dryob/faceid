@@ -36,22 +36,27 @@ def _start_nas_watchdog(guard_module):
 
 
 def _start_retention_worker(gallery, cfg):
-    """Keep provisional and inactive derived data within configured TTLs."""
+    """Run the same retention sweep at startup and on each timer tick."""
     interval = max(60.0, float(cfg["faceid"].get("retention_check_seconds", 3600)))
     unknown_ttl = float(cfg["faceid"].get("unknown_retention_seconds", 7 * 86400))
-    person_ttl = float(cfg["faceid"].get("person_retention_seconds", 90 * 86400))
     promoted_ttl = float(cfg["faceid"].get("promoted_retention_seconds", 90 * 86400))
+    person_ttl = float(cfg["faceid"].get("person_retention_seconds") or 0)
+
+    def sweep():
+        gallery.expire_unknowns(ttl_seconds=unknown_ttl,
+                                promoted_ttl_seconds=promoted_ttl)
+        if person_ttl > 0:
+            gallery.expire_persons(ttl_seconds=person_ttl)
 
     def clean():
         while True:
             time.sleep(interval)
             try:
-                gallery.expire_unknowns(ttl_seconds=unknown_ttl,
-                                        promoted_ttl_seconds=promoted_ttl)
-                gallery.expire_persons(ttl_seconds=person_ttl)
+                sweep()
             except Exception:
                 log.exception("retention sweep failed")
 
+    sweep()
     threading.Thread(target=clean, name="faceid-retention", daemon=True).start()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -91,11 +96,6 @@ def main():
                       top_k=int(cfg["faceid"].get("match_top_k", 3)),
                       max_per_person=int(cfg["faceid"].get("max_faces_per_person", 40)),
                       storage_guard=guarded_write)
-    gallery.expire_unknowns(
-        ttl_seconds=float(cfg["faceid"].get("unknown_retention_seconds", 7 * 86400)),
-        promoted_ttl_seconds=float(cfg["faceid"].get("promoted_retention_seconds", 90 * 86400)),
-    )
-    gallery.expire_persons(ttl_seconds=float(cfg["faceid"].get("person_retention_seconds", 90 * 86400)))
     _start_retention_worker(gallery, cfg)
     gallery.trimmed_keep = int(cfg["faceid"].get("trimmed_keep", 10))
     gallery.max_ignore_anchors = int(cfg["faceid"].get("max_ignore_anchors", 0))

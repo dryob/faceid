@@ -281,7 +281,7 @@ cap). It has to be capped: the whole file is rewritten on every recording, so wi
 limit the per-file cost grows with everything processed before it — about 320 ms per
 recording once 50,000 entries have accumulated. Dropping an old entry costs nothing but
 reading that file once more if it is still there. **Enrolled faces are unaffected** — the
-gallery lives in `data/persons` and never expires.
+gallery lives in `data/persons` and never expires by default.
 
 ⚠️ **Set the cap above the number of files the folder actually holds.** If the folder
 permanently holds more than the index can remember, every scan re-processes whatever fell
@@ -592,6 +592,13 @@ See [CHANGELOG.md](CHANGELOG.md) for the full history.
   recognition on your cameras may be legally required. Be a good human.
 
 ## Configuration reference
+
+Standalone FaceID keeps enrolled people indefinitely when `faceid.person_retention_seconds`
+is omitted, zero or negative. A positive value enables automatic deletion at startup
+and during periodic cleanup. If more than that many seconds have passed since a person's
+`last_seen`, FaceID deletes **their entire directory**, including photos and embeddings.
+Unknown and promoted anonymous observations have separate retention periods of 7 and
+90 days by default, respectively.
 
 See [docs/example-config.yaml](docs/example-config.yaml) — every option is commented. The two knobs
 that matter most:

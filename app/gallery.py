@@ -1119,10 +1119,12 @@ class Gallery:
                 self.reload()
                 raise
 
-    def expire_persons(self, ttl_seconds: float = 90 * 86400,
+    def expire_persons(self, ttl_seconds: float = 0,
                        now: float | None = None) -> list[str]:
-        """Delete derived person galleries not observed within the retention window."""
-        cutoff = (time.time() if now is None else now) - max(0.0, ttl_seconds)
+        """Delete enrolled persons by last_seen only for a positive retention period."""
+        if ttl_seconds <= 0:
+            return []
+        cutoff = (time.time() if now is None else now) - ttl_seconds
         stale = []
         with self._lock:
             for slug, entry in self._cache.items():
