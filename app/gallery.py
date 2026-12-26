@@ -152,7 +152,7 @@ class Gallery:
                                   absent_slugs: set[str] | None = None) -> Path:
         """Snapshot all affected person directories before a cross-person move.
 
-        ``absent_slugs`` marks directories created as part of the operation.  They
+        ``absent_slugs`` marks directories to be created after preparation.  They
         must be removed during crash recovery when the process dies after creation
         but before the move is committed; an empty newly-created person is not a
         valid recovery result.
@@ -166,7 +166,13 @@ class Gallery:
         absent_slugs = absent_slugs or set()
         for slug in dict.fromkeys(slugs):
             source = self.persons_dir / slug
-            existed = source.is_dir()
+            if slug in absent_slugs:
+                if source.exists() or source.is_symlink():
+                    remove_tree_pinned(tx, self.storage_guard)
+                    raise FileExistsError(source)
+                existed = False
+            else:
+                existed = source.is_dir()
             backup = backup_root / slug
             if existed:
                 copy_tree_pinned(source, backup, self.storage_guard)
@@ -183,19 +189,24 @@ class Gallery:
         self._write_transaction_journal(tx, payload)
         remove_tree_pinned(tx, self.storage_guard)
 
-    def _rollback_person_transaction(self, tx: Path) -> None:
-        """Restore a failed cross-person operation immediately and remove staging."""
-        payload = json.loads((tx / "journal.json").read_text(encoding="utf-8"))
+    def _rollback_person_transaction(self, tx: Path, payload: dict | None = None) -> None:
+        """Restore a failed cross-person operation and remove staging."""
+        if payload is None:
+            payload = json.loads((tx / "journal.json").read_text(encoding="utf-8"))
         backup_root = tx / "persons"
         for record in payload.get("records", []):
             slug = str(record["slug"])
             current = self.persons_dir / slug
-            remove_tree_pinned(current, self.storage_guard)
-            if record.get("created_by_operation"):
-                continue
-            backup = backup_root / slug
-            if record.get("existed") and backup.is_dir():
+            # Older splits sometimes marked even the source as newly created.
+            # A pre-existing snapshot takes precedence over that flag.
+            if record.get("existed"):
+                backup = backup_root / slug
+                if not backup.is_dir():
+                    raise FileNotFoundError(backup)
+                remove_tree_pinned(current, self.storage_guard)
                 copy_tree_pinned(backup, current, self.storage_guard)
+            elif record.get("existed") is False and record.get("created_by_operation") is True:
+                remove_tree_pinned(current, self.storage_guard)
         remove_tree_pinned(tx, self.storage_guard)
 
     def _recover_person_transactions(self):
@@ -213,17 +224,7 @@ class Gallery:
                     remove_tree_pinned(tx, self.storage_guard)
                     continue
                 self._ensure_storage()
-                backup_root = tx / "persons"
-                for record in payload.get("records", []):
-                    slug = str(record["slug"])
-                    current = self.persons_dir / slug
-                    remove_tree_pinned(current, self.storage_guard)
-                    if record.get("created_by_operation"):
-                        continue
-                    backup = backup_root / slug
-                    if record.get("existed") and backup.is_dir():
-                        copy_tree_pinned(backup, current, self.storage_guard)
-                remove_tree_pinned(tx, self.storage_guard)
+                self._rollback_person_transaction(tx, payload)
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 log.error("could not recover gallery transaction %s: %s", tx, exc)
 
@@ -728,36 +729,41 @@ class Gallery:
             self._persist(slug)
             return True
 
-    def create_person(self, name: str) -> str:
+    def _person_slug_locked(self, name: str) -> str:
+        """Resolve a display name or choose an unused slug while holding _lock."""
+        # Older versions may have used a different slug for the same name.
+        for existing_slug, entry in self._cache.items():
+            if _same_name(entry["name"], name):
+                return existing_slug
+
+        # Different names can legitimately have the same ASCII projection.
         slug = slugify(name)
+        if slug in self._cache or (self.persons_dir / slug).exists():
+            digest = hashlib.sha256(
+                unicodedata.normalize("NFKC", name).strip().casefold().encode("utf-8")
+            ).hexdigest()[:10]
+            base = f"{slug}-{digest}"
+            slug = base
+            suffix = 2
+            while slug in self._cache or (self.persons_dir / slug).exists():
+                slug = f"{base}-{suffix}"
+                suffix += 1
+        return slug
+
+    def _init_person_locked(self, slug: str, name: str) -> None:
+        self._mkdir_nas(self.persons_dir / slug)
+        self._cache[slug] = {"name": name, "emb": np.zeros((0, 512), dtype=np.float32),
+                             "files": [], "favorite": False, "sources": {},
+                             "last_seen": 0.0, "person_uuid": str(uuid.uuid4())}
+
+    def create_person(self, name: str) -> str:
         with self._lock:
             self._ensure_storage()
-            # Creating the same display name again is idempotent, even if an older
-            # version used a different slugging scheme for it.
-            for existing_slug, entry in self._cache.items():
-                if _same_name(entry["name"], name):
-                    return existing_slug
-
-            # Different names can legitimately have the same ASCII projection
-            # ("Alex" / "Alex!", or names from different non-Latin scripts). Never
-            # silently turn such a request into the already-existing person.
-            if slug in self._cache or (self.persons_dir / slug).exists():
-                digest = hashlib.sha256(
-                    unicodedata.normalize("NFKC", name).strip().casefold().encode("utf-8")
-                ).hexdigest()[:10]
-                base = f"{slug}-{digest}"
-                slug = base
-                suffix = 2
-                while slug in self._cache or (self.persons_dir / slug).exists():
-                    slug = f"{base}-{suffix}"
-                    suffix += 1
-            pdir = self.persons_dir / slug
-            self._mkdir_nas(pdir)
-            self._cache[slug] = {"name": name, "emb": np.zeros((0, 512), dtype=np.float32),
-                                 "files": [], "favorite": False, "sources": {},
-                                 "last_seen": 0.0, "person_uuid": str(uuid.uuid4())}
-            self._persist(slug)
-        return slug
+            slug = self._person_slug_locked(name)
+            if slug not in self._cache:
+                self._init_person_locked(slug, name)
+                self._persist(slug)
+            return slug
 
     def add_face(self, slug: str, crop_bgr: np.ndarray, embedding: np.ndarray,
                  source: dict | None = None) -> str:
@@ -1080,43 +1086,54 @@ class Gallery:
                 raise
 
     def split_person(self, slug: str, files: list[str], new_name: str) -> tuple[str, int]:
-        """Move selected references into a new durable person (the split operation)."""
+        """Move distinct references to a new person, returning (slug, moved).
+
+        An empty selection leaves the source unchanged. An existing display
+        name resolves to its own slug with zero moves, as split never merges.
+        """
         with self._lock:
-            source = self._cache.get(slug)
-            if source is None:
+            original = self._cache.get(slug)
+            if original is None:
                 raise KeyError(slug)
-            selected = [fname for fname in files if fname in source["files"]]
             self._ensure_storage()
-        # create_person takes the same non-reentrant lock; create it between the
-        # validation and the move, then reacquire the lock for the transaction.
-        new_slug = self.create_person(new_name)
-        with self._lock:
-            source = self._cache.get(slug)
-            if source is None:
-                raise KeyError(slug)
-            destination = self._cache[new_slug]
+            selected = list(dict.fromkeys(f for f in files if f in original["files"]))
+            if not selected:
+                return slug, 0
+            new_slug = self._person_slug_locked(new_name)
+            if new_slug in self._cache:
+                # A split must never merge into an existing person, including itself.
+                return new_slug, 0
+
             tx = self._begin_person_transaction([slug, new_slug], "split",
                                                 absent_slugs={new_slug})
             try:
+                self._init_person_locked(new_slug, new_name)
+                destination = self._cache[new_slug]
+                destination["last_seen"] = max(0.0, float(original.get("last_seen", 0.0)))
+                # Keep the original cache entry intact for rollback under this lock.
+                source = {**original, "files": list(original["files"]),
+                          "sources": dict(original.get("sources", {}))}
                 for fname in selected:
+                    target = self.persons_dir / new_slug / fname
+                    if target.exists() or target.is_symlink():
+                        raise FileExistsError(target)
+                    rename_pinned(self.persons_dir / slug / fname, target, self.storage_guard)
                     idx = source["files"].index(fname)
                     destination["emb"] = np.vstack([destination["emb"], source["emb"][idx][None, :]])
                     destination["files"].append(fname)
-                    if fname in source.get("sources", {}):
-                        destination.setdefault("sources", {})[fname] = source["sources"].pop(fname)
-                    destination["last_seen"] = max(float(destination.get("last_seen", 0.0)),
-                                                     float(source.get("last_seen", 0.0)))
-                    rename_pinned(self.persons_dir / slug / fname,
-                                  self.persons_dir / new_slug / fname, self.storage_guard)
+                    if fname in source["sources"]:
+                        destination["sources"][fname] = source["sources"].pop(fname)
                     source["files"].pop(idx)
                     source["emb"] = np.delete(source["emb"], idx, axis=0)
+                self._cache[slug] = source
                 self._persist(slug)
                 self._persist(new_slug)
                 self._finish_person_transaction(tx)
-                return new_slug, len(destination["files"])
+                return new_slug, len(selected)
             except Exception:
+                self._cache[slug] = original
+                self._cache.pop(new_slug, None)
                 self._rollback_person_transaction(tx)
-                self.reload()
                 raise
 
     def expire_persons(self, ttl_seconds: float = 90 * 86400,
