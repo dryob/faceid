@@ -9,7 +9,6 @@ RUN pip install --no-cache-dir -r /tmp/requirements.txt
 RUN pip install --no-cache-dir --force-reinstall --no-deps opencv-python-headless==5.0.0.93
 COPY app /app/app
 COPY static /app/static
-COPY config.yaml /app/config.yaml
 COPY faceid_nas_guard.py /app/faceid_nas_guard.py
 WORKDIR /app
 ENV PYTHONPATH=/app PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=2
