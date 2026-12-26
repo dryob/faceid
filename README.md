@@ -5,11 +5,7 @@ on top of [Frigate](https://frigate.video). It uses the same model family as Imm
 CompreFace (**InsightFace `buffalo_l`**: SCRFD detection + ArcFace embeddings) and was
 built because Frigate's built-in face recognition UX didn't cut it:
 
-FaceID can also run without Frigate by watching a directory of completed recordings.
-It samples frames from each new video, groups repeated views of the same face within the
-clip, and sends each distinct face through the normal gallery, unknown-review, history,
-and MQTT pipeline. Processed file fingerprints survive restarts, and input files are
-opened read-only and never changed.
+> **Choose the right build.** The [standalone service](app/main.py) in this fork requires Frigate, MQTT, and [NAS-backed storage](#install-standalone-lxc-vm-bare-metal). Only the [add-on entry point](faceid-addon/app/main.py) starts the completed-recording watcher, and the packaged add-on does not expose its folder options.
 
 - **No train-tab treadmill.** Matching is nearest-neighbor over face embeddings — every
   image you assign is a visible reference point, with no training cycles and no queue
@@ -32,12 +28,7 @@ opened read-only and never changed.
   galleries lean: when it's exceeded, the reference **most similar to the rest** is set
   aside (so unusual angles are kept, not lost) — visibly, on the person card, where you
   can restore it. The cap is adjustable in the Settings tab.
-- **Home Assistant native.** MQTT discovery sensors per camera (presence-window state like
-  `Alice, Bob` → `nobody`), plus a per-recognition event topic for automations — and a
-  [notification blueprint](blueprints/faceid-name-the-person.yaml) that puts the recognised
-  name into the Frigate notification you already get, by *replacing* it once the name is
-  known — independent of which Frigate version puts the name where, and carrying the score
-  and zones with it. ([Why a Frigate-side blueprint often shows no name](#getting-the-name-into-your-frigate-notification).)
+- **Home Assistant.** The standalone service publishes anonymous observations. The name-based [notification blueprint](blueprints/faceid-name-the-person.yaml) requires the add-on event format; see [Home Assistant](#home-assistant).
 - **Tags flow back to Frigate.** Recognized names are written as `sub_label`, so you can
   filter clips by person in Frigate's Explore view — including retroactively: the history
   scan tags past events, and assigning a face in the review UI tags its original event too.
@@ -102,14 +93,11 @@ recognition model itself, once, on first start:
 - **From where:** the official [InsightFace GitHub release](https://github.com/deepinsight/insightface/releases/tag/v0.7)
 - **Size:** ~300 MB, cached on disk afterwards (survives restarts and app updates)
 
-After that download, FaceID works completely offline. Your camera images and face data
-never leave your machine.
+Recognition runs locally, but standalone storage is networked. Face crops and embeddings can be sent to the configured NAS writer. Keep the writer and both mounts inside your trusted boundary.
 
 ## Requirements
 
-- Either Frigate 0.16+ with MQTT, or a readable directory of completed recordings.
-  MQTT remains optional in folder mode; enable it only when Home Assistant discovery and
-  recognition events are wanted.
+- Standalone: Frigate 0.16+ with MQTT, an external NAS writer and the data and model mounts described below. The folder example refers to the add-on source only.
 - A CPU with AVX (any Intel/AMD from the last decade; no GPU needed).
   **Running HAOS/your host in a VM?** The default virtual CPU model (e.g. Proxmox `kvm64`)
   hides AVX — set the VM CPU type to `host` and cold-restart the VM, or the recognition
@@ -174,7 +162,25 @@ The app is built locally on your machine (amd64/aarch64). See
 
 ## Install standalone (LXC, VM, bare metal)
 
-Tested on Debian 12/13 and Ubuntu 22.04+; any Linux with Python 3.10+ works.
+Standalone requires **a durable external NAS writer and two mounted NAS roots**.
+This repository supplies the writer client and the guard. The deployment must
+provide the writer service and both mounts. **There is no local-disk fallback.**
+
+- **External writer.** `FACEID_NAS_WRITER_URL` and `FACEID_NAS_WRITER_TOKEN`
+  are mandatory environment variables. The writer must accept bearer-authenticated
+  JSON POST requests and return HTTP 204 on success. [app/nas_io.py](app/nas_io.py)
+  uses `mkdir`, `write` (base64 content), `rename`, `unlink` and `rmdir`.
+- **Data mount.** `FACEID_NAS_WRITER_ROOT` identifies the mounted data root.
+  The guard has a default, but the write client requires an explicit value.
+  The application's `data/` directory must resolve at or below this root.
+  The client rejects paths outside it and sends relative paths to the writer.
+  The writer must map them to the same NAS tree the app reads.
+- **Model mount.** `FACEID_MODEL` selects the root checked by the guard.
+  [app/engine.py](app/engine.py) independently uses `INSIGHTFACE_ROOT` for
+  the model cache. The cache must reside on the verified model mount. The
+  defaults differ, and the guard does not check the engine's actual cache location.
+
+[app/main.py](app/main.py) runs [the storage guard](faceid_nas_guard.py) before starting. The example service and Compose file do not provision the writer or the required mounts. The root image uses `/app`, but the sample Compose targets `/opt/faceid`; a named local volume is not a NAS mount. The steps below describe Python setup only. Do not start the service until the paths and writer are configured for your deployment.
 
 **1. System packages**
 
@@ -220,7 +226,7 @@ port 8971:
 
 ```yaml
 frigate:
-  url: https://192.168.1.10:8971
+  url: https://frigate.example.invalid:8971
   user: faceid
   password: secret
   verify_tls: false     # Frigate's default certificate is self-signed
@@ -236,9 +242,8 @@ Trade-offs, TLS, what FaceID actually requests, and which setup fits which netwo
 
 ## Completed-recording folder mode (without Frigate)
 
-Contributed by [@thethereza](https://github.com/thethereza) — the idea and the implementation are his. FaceID began as a Frigate companion, but the recognition, gallery, unknown review and history were never Frigate-specific; only the source of the images was.
+**Add-on source only.** The standalone entry point does not start `FolderIngest`. The packaged add-on's [schema](faceid-addon/config.yaml) and [launcher](faceid-addon/run.sh) do not currently pass folder settings through. This example describes the Python worker's input, not an option you can enable in the stock UI:
 
-Set `frigate.enabled: false` and add a `folder` section to `config.yaml`:
 
 ```yaml
 frigate:
@@ -280,8 +285,7 @@ duplicate sightings. That index is capped at **5,000 files** by default
 cap). It has to be capped: the whole file is rewritten on every recording, so without a
 limit the per-file cost grows with everything processed before it — about 320 ms per
 recording once 50,000 entries have accumulated. Dropping an old entry costs nothing but
-reading that file once more if it is still there. **Enrolled faces are unaffected** — the
-gallery lives in `data/persons` and never expires.
+reading that file once more if it is still there. Index eviction does not itself remove gallery entries; gallery retention is separate.
 
 ⚠️ **Set the cap above the number of files the folder actually holds.** If the folder
 permanently holds more than the index can remember, every scan re-processes whatever fell
@@ -520,6 +524,10 @@ Settings changed here (thresholds + backup) are stored in `data/settings.json` a
 
 ## Home Assistant
 
+**Standalone:** the event contains only `anonymous_person_uuid`, `camera` and `last_seen`. It does not supply display names, scores, Frigate event IDs or zones. A retained UUID records the last observation and is not proof of current presence.
+
+**Add-on event format:** the examples in this section use the add-on, not the root service.
+
 Sensors appear automatically via MQTT discovery (`sensor.faceid_<camera>` for every
 camera in `discovery_cameras`). The state lists everyone recognized within
 `presence_window` seconds (`Alice, Bob`), then falls back to `nobody`. Attributes carry
@@ -563,6 +571,8 @@ reaching FaceID, because FaceID only acts on events that have a snapshot.
 
 ## Getting the name into your Frigate notification
 
+The name-based workflow below requires the add-on event format.
+
 Frigate's own notification fires the moment a person is detected — seconds before FaceID
 has a name — and the common blueprints read a field that stays empty even once it exists.
 Both are fixable.
@@ -586,8 +596,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full history.
   and your Home Assistant login instead. Either way: it manages biometric data — keep
   it on a trusted LAN and don't expose port 8600 to the internet (Basic Auth without
   TLS is not internet-grade protection).
-- All face data stays in `data/` on your host (JPEG crops + embeddings). Delete a person
-  and their data is gone.
+- Deleting a gallery entry does not necessarily erase older recognition history, retained MQTT messages or backups. Review these separately when removing biometric data.
 - Depending on where you live, informing household members/visitors about face
   recognition on your cameras may be legally required. Be a good human.
 
