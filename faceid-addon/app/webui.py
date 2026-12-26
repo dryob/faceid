@@ -527,11 +527,14 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         if "unknown_threshold" in updates: processor.unknown_thr = float(updates["unknown_threshold"])
         if "ignore_threshold" in updates: processor.ignore_thr = float(updates["ignore_threshold"])
         trimmed = 0
-        if "max_faces_per_person" in updates:
-            gallery.max_per_person = int(updates["max_faces_per_person"])
-            trimmed = gallery.enforce_cap_all()
         if "trimmed_keep" in updates:
             gallery.trimmed_keep = int(updates["trimmed_keep"])
+        if "max_faces_per_person" in updates:
+            old_cap = gallery.max_per_person
+            new_cap = updates["max_faces_per_person"]
+            gallery.max_per_person = new_cap
+            if new_cap > 0 and (old_cap == 0 or new_cap < old_cap):
+                trimmed = gallery.enforce_cap_all()
         if "match_top_k" in updates:
             gallery.top_k = max(1, int(updates["match_top_k"]))
         if "max_ignore_anchors" in updates:
@@ -625,8 +628,14 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
                     updates[k] = min(max(int(body[k]), lo), hi)
         for k, (lo, hi) in INT_SPEC.items():
             if k in body:
-                try: updates[k] = min(max(int(body[k]), lo), hi)
-                except (TypeError, ValueError): raise HTTPException(400, f"{k} not an int")
+                raw = body[k]
+                try: v = int(raw)
+                except (TypeError, ValueError, OverflowError): raise HTTPException(400, f"{k} not an int")
+                if k in ("max_faces_per_person", "trimmed_keep"):
+                    if v < 0 or isinstance(raw, bool) or (isinstance(raw, float) and raw != v):
+                        raise HTTPException(400, f"{k} must be a non-negative integer")
+                # 0 = unbegrenzt, nur positive Limits auf 5–100 begrenzen.
+                updates[k] = 0 if k == "max_faces_per_person" and v == 0 else min(max(v, lo), hi)
         trimmed, deferred = _apply_settings(updates)
         return {"ok": True, "applied": updates, "trimmed": trimmed, "deferred": deferred}
 
