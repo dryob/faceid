@@ -243,7 +243,7 @@ class EventProcessor:
                 self.storage_guard,
             )
         except Exception:
-            log.exception("could not persist aggregate FaceID last_seen state")
+            log.error("could not persist aggregate FaceID last_seen state")
             try:
                 temporary.unlink(missing_ok=True)
             except OSError:
@@ -365,7 +365,7 @@ class EventProcessor:
             # (which is handled as success above) or raises on a failed request.
             return self.ha_publisher.publish_topic(topic, payload, retain=retain) is not False
         except Exception:
-            log.exception("could not publish HA MQTT topic %s", topic)
+            log.error("could not publish HA MQTT topic")
             return False
 
     # ---------- MQTT ----------
@@ -803,82 +803,119 @@ class EventProcessor:
         """Beendete Events abschließen: Unknown ablegen, 'unbekannt' melden, aufräumen."""
         while True:
             time.sleep(5)
-            now = time.time()
+            try:
+                self._finalize_once(time.time())
+            except Exception:
+                # A failure outside an individual job must not end the only loop.
+                log.error("finalizer cycle interrupted, will retry next cycle")
+
+    def _finalize_once(self, now: float):
+        # Exception messages and tracebacks can contain event IDs and payloads.
+        try:
             self._publish_health_heartbeat(now=now)
-            for cam in list(self.present.keys()):
-                self._publish_presence(cam)  # abgelaufene Personen austragen -> ggf. 'niemand'
+        except Exception:
+            log.error("finalizer heartbeat failed")
+        for cam in list(self.present):
+            try:
+                self._publish_presence(cam)
+            except Exception:
+                log.error("finalizer camera presence refresh failed")
+        self._refresh_label_mapping()
+        for eid in list(self.events):
+            try:
+                self._finalize_event(eid, self.events[eid], now)
+            except Exception:
+                # Keep the original state, including successful writes and sends.
+                log.error("event finalization failed, will retry next cycle")
+
+    def _refresh_label_mapping(self):
+        # A damaged mapping must not interrupt recognition history either.
+        try:
             self._publish_label_mapping()
-            for eid in list(self.events.keys()):
-                st = self.events[eid]
-                expired = now - st["created"] > 600
-                if not (st["ended"] or expired):
-                    continue
-                if now - st["last_try"] < self.retry_secs + 1 and not expired:
-                    continue  # letzter Versuch evtl. noch in der Queue
-                # Snapshot hat nichts gefunden -> in der Aufnahme nachsehen, bevor das
-                # Ereignis verworfen wird. Erst hier, weil der Clip erst am Ende steht.
-                if (self.clip_fallback and st["best_person"] is None
-                        and st["best_unknown"] is None and not st.get("clip_tried")
-                        and now >= st.get("clip_retry_after", 0)
-                        and self._clip_wanted(st["camera"])):
-                    st["clip_tried"] = True
-                    try:
-                        self.clip_queue.put_nowait(eid)
-                        st["clip_pending"] = True
-                        st["clip_since"] = now
-                        continue
-                    except queue.Full:
-                        log.info("event %s: clip queue full, skipping the recording scan", eid)
-                if st.get("clip_pending"):
-                    if now - st.get("clip_since", now) < 300:
-                        continue      # laeuft noch
-                    log.warning("event %s: recording scan did not finish, closing anyway", eid)
-                    st["clip_pending"] = False
-                if st["best_person"] is None and st["best_unknown"] is not None:
-                    u = st["best_unknown"]
-                    crop, emb, full = u["crop"], u["emb"], u.get("full")
-                    if self.hires_enroll and not u.get("from_clip"):
-                        # schärferes Gesicht aus der Aufnahme holen (bessere Referenz)
-                        try:
-                            hi = upgrade_face(self.engine, self.frigate, st["camera"],
-                                              st.get("start_time"), st.get("end_time"), emb,
-                                              event_id=eid,
-                                              storage_guard=self.gallery.storage_guard)
-                        except Exception:
-                            hi = None
-                        if hi is not None:
-                            face, img = hi
-                            old_w = int(u["crop"].shape[1])
-                            new_w = int(face.bbox[2] - face.bbox[0])
-                            if new_w > old_w:
-                                crop, emb, full = crop_face(img, face.bbox), face.normed_embedding, img
-                                log.info("event %s: sharper reference from the recording (%dpx instead of %dpx)",
-                                         eid, new_w, old_w)
-                    uid = self.gallery.save_unknown(
-                        crop, emb,
-                        {"camera": st["camera"], "event_id": eid,
-                         "event_ts": st.get("start_time"),
-                         "observation_key": f"{eid}:unknown",
-                         "guess": u["guess"], "guess_score": round(u["guess_score"], 3)},
-                        full_bgr=None,
-                    )
-                    # crop/emb statt u[...]: kommt der schaerfere Ausschnitt aus der
-                    # Aufnahme, ist genau der auch der gemeldete.
-                    anonymous_uuid = None
-                    if uid is not None:
-                        self.gallery.unknown_clusters()
-                        anonymous_uuid = self.gallery.anonymous_person_uuid(uid)
-                    self._publish_recognition(eid, st, "unknown", u["guess_score"],
-                                              crop=crop, emb=emb,
-                                              anonymous_person_uuid=anonymous_uuid)
-                    log.info("event %s: unknown face stored (%s)", eid, uid)
-                self.events.pop(eid, None)
+        except Exception:
+            log.error("label mapping refresh failed")
+
+    def _finalize_event(self, eid: str, st: dict, now: float):
+        expired = now - st["created"] > 600
+        if not (st["ended"] or expired):
+            return
+        if now - st["last_try"] < self.retry_secs + 1 and not expired:
+            return  # letzter Versuch evtl. noch in der Queue
+        # Snapshot hat nichts gefunden -> in der Aufnahme nachsehen, bevor das
+        # Ereignis verworfen wird. Erst hier, weil der Clip erst am Ende steht.
+        if (self.clip_fallback and st["best_person"] is None
+                and st["best_unknown"] is None and not st.get("clip_tried")
+                and now >= st.get("clip_retry_after", 0)
+                and self._clip_wanted(st["camera"])):
+            st["clip_tried"] = True
+            try:
+                self.clip_queue.put_nowait(eid)
+            except queue.Full:
+                log.info("clip queue full, skipping the recording scan")
+            except Exception:
+                st["clip_tried"] = False
+                raise
+            else:
+                st["clip_pending"] = True
+                st["clip_since"] = now
+                return
+        if st.get("clip_pending"):
+            if now - st.get("clip_since", now) < 300:
+                return      # laeuft noch
+            log.warning("recording scan did not finish, closing anyway")
+            st["clip_pending"] = False
+        if st["best_person"] is None and st["best_unknown"] is not None:
+            self._finalize_unknown(eid, st)
+        if self.events.get(eid) is st:
+            self.events.pop(eid, None)
+
+    def _finalize_unknown(self, eid: str, st: dict):
+        # Resume after the last successful operation. Keep the actual saved crop
+        # (possibly upgraded), never another copy of the full frame.
+        pending = st.get("finalizing_unknown")
+        if pending is None:
+            u = st["best_unknown"]
+            crop, emb = u["crop"], u["emb"]
+            if self.hires_enroll and not u.get("from_clip"):
+                try:
+                    hi = upgrade_face(self.engine, self.frigate, st["camera"],
+                                      st.get("start_time"), st.get("end_time"), emb,
+                                      event_id=eid, storage_guard=self.gallery.storage_guard)
+                except Exception:
+                    hi = None
+                if hi is not None:
+                    face, img = hi
+                    if int(face.bbox[2] - face.bbox[0]) > int(crop.shape[1]):
+                        crop, emb = crop_face(img, face.bbox), face.normed_embedding
+            key = f"{eid}:unknown"
+            score = u["guess_score"]
+            uid = self.gallery.save_unknown(
+                crop, emb,
+                {"camera": st["camera"], "event_id": eid,
+                 "event_ts": st.get("start_time"), "observation_key": key,
+                 "guess": u["guess"], "guess_score": round(score, 3)},
+                full_bgr=None,
+            )
+            pending = st["finalizing_unknown"] = {
+                "uid": uid, "crop": crop, "emb": emb, "score": score,
+                "observation_key": key,
+            }
+        if pending["uid"] is not None and "uuid" not in pending:
+            if not pending.get("clustered"):
+                self.gallery.unknown_clusters()
+                pending["clustered"] = True
+            pending["uuid"] = self.gallery.anonymous_person_uuid(pending["uid"])
+        self._publish_recognition(eid, st, "unknown", pending["score"],
+                                  crop=pending["crop"], emb=pending["emb"],
+                                  anonymous_person_uuid=pending.get("uuid"))
 
     # ---------- Publish ----------
 
     def _publish_recognition(self, eid: str, st: dict, name: str, score: float,
                              crop=None, emb=None, anonymous_person_uuid=None):
-        observed_at = self._observation_time(st)
+        pending = st.get("finalizing_unknown") if name == "unknown" else None
+        already_listed = pending is not None and "observed_at" in pending
+        observed_at = pending["observed_at"] if already_listed else self._observation_time(st)
         payload = {
             "person": name, "score": round(float(score), 3), "camera": st["camera"],
             "event_id": eid, "ts": observed_at,
@@ -892,7 +929,12 @@ class EventProcessor:
         # permitted substitute for an anonymous UUID.
         ha_payload = (anonymous_ha_payload(anonymous_person_uuid, st["camera"], observed_at)
                       if anonymous_person_uuid else None)
-        self.recent.appendleft(payload)
+        # A retry after a failed durable write is the same sighting, even when
+        # the source lacked a timestamp and we had to use the processing time.
+        if not already_listed:
+            self.recent.appendleft(payload)
+            if pending is not None:
+                pending["observed_at"] = observed_at
         # faceid/event genau einmal pro (Event, Person) — Score-Verbesserungen lösen keine
         # erneute Meldung aus (sonst mehrere Notifications für dieselbe Sichtung).
         # Eine MENGE, kein einzelner Name: in einem Vollbild koennen mehrere Bekannte
@@ -929,7 +971,7 @@ class EventProcessor:
                     # paho wirft durchaus (etwa ValueError bei zu grosser Nachricht).
                     # Ungefangen risse das die ganze Erkennung mit — Sensor, Verlauf und
                     # sub_label eingeschlossen —, obwohl nur die Meldung misslang.
-                    log.exception("could not publish the recognition for %s", name)
+                    log.error("could not publish the recognition")
                     # Wirft der Aufruf, wurde garantiert nichts eingereiht — also wie ein
                     # fehlender Broker behandeln, damit ein spaeterer Treffer die Meldung
                     # nachholen darf. Ein neutrales None waere hier falsch: es zaehlte
@@ -960,7 +1002,7 @@ class EventProcessor:
             try:
                 self.ha_publisher.publish(ha_payload)
             except Exception:
-                log.exception("could not publish the anonymous event to Home Assistant")
+                log.error("could not publish the anonymous event to Home Assistant")
             else:
                 ha_announced.add(name)
         # "unknown" gehoert NICHT in die Anwesenheitsliste. Der Sensor-State ist eine
@@ -982,7 +1024,7 @@ class EventProcessor:
             # The mapping sensor is the live, authorized UI-label surface used by
             # the overview.  Refresh it after each valid observation so its
             # per-person last_seen is the cross-camera maximum, not a startup time.
-            self._publish_label_mapping()
+            self._refresh_label_mapping()
         # Den TATSAECHLICH benutzten Ausschnitt festhalten. Der Frigate-Snapshot wird
         # waehrend des Ereignisses fortlaufend ersetzt und zeigt spaeter oft einen anderen
         # Moment — eine Nachpruefung an ihm fuehrt in die Irre. Siehe app/history.py.
@@ -1005,7 +1047,7 @@ class EventProcessor:
             # truege eine Zeile faelschlich "nicht gemeldet", wenn ausgerechnet der
             # gemeldete Treffer keinen Ausschnitt hatte. Unbekannte behalten je Erkennung
             # eine eigene Zeile (s. unten), dort zaehlt nur diese eine Meldung.
-            published = (sent if name == "unknown"
+            published = (sent if name == "unknown" and pending is None
                          else name in st.get("reported_names", ()))
             # Bekannte Ungenauigkeit, bewusst so belassen: Eine Zeile, die nach einer
             # Verdraengung neu entsteht, traegt den Wert der ausloesenden statt der
@@ -1031,10 +1073,10 @@ class EventProcessor:
                     hids.pop(name, None)
                     hid = None
             if hid is None:
-                hid = self.history.add(
-                    crop, emb, {k: v for k, v in payload.items() if k != "ts"}
-                    | {"ts": payload["ts"], "attempt": st.get("attempts"),
-                       "reported": published})
+                meta = dict(payload, attempt=st.get("attempts"), reported=published)
+                if pending is not None:
+                    meta["observation_key"] = pending["observation_key"]
+                hid = self.history.add(crop, emb, meta)
                 if hid is not None and name != "unknown":
                     hids[name] = hid
 
