@@ -64,7 +64,8 @@ class Gallery:
         self.self_outlier_ratio = 0.0
         self.self_outlier_min_photos = 5  # darunter ist der Median nicht belastbar
         self.dedupe_threshold = 0.65  # ab hier gilt ein Foto als Duplikat (Hover-Highlight + Dedup)
-        self._lock = threading.Lock()
+        # Restore holds the mutation lock while calling reload() and persons().
+        self._lock = threading.RLock()
         self._cache = {}  # slug -> {"name":..., "emb": np.ndarray, "files": [...]}
         self._ign_emb = np.zeros((0, 512), dtype=np.float32)
         self._ign_ids: list[str] = []

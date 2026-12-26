@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import secrets
+import shutil
 import tarfile
 import threading
 import time
@@ -18,7 +19,7 @@ from pydantic import BaseModel
 
 from . import logbuffer
 from .engine import FaceEngine, crop_face, find_face_padded
-from .backup_util import build_backup_gz, write_backup_file, prune_backups
+from .backup_util import BACKUP_SUBDIRS, build_backup_gz, write_backup_file, prune_backups
 from pathlib import Path as _P
 
 log = logging.getLogger("faceid.web")
@@ -31,6 +32,83 @@ class AssignBody(BaseModel):
 
 class NameBody(BaseModel):
     name: str
+
+
+def _replace_gallery(data_dir: Path, gallery, write_members) -> tuple[int, int]:
+    """Stage on the data volume. Only discard the originals after a successful reload."""
+    stage = data_dir / f".restore-{secrets.token_hex(16)}"
+    stage.mkdir(mode=0o700)
+    moves = []
+
+    def move(source, target):
+        moves.append((source, target))
+        source.rename(target)
+
+    def switch():
+        for sub in BACKUP_SUBDIRS:
+            live = data_dir / sub
+            if live.is_symlink():
+                raise NotADirectoryError(live)
+            if live.exists():
+                if not live.is_dir():
+                    raise NotADirectoryError(live)
+                move(live, stage / f"old-{sub}")
+            move(stage / sub, live)
+
+    def rollback(reloading):
+        rolled_back = True
+        for source, target in reversed(moves):
+            try:
+                # If the rename failed before moving anything, the source is intact.
+                # Both paths present means a conflict, never discard either tree.
+                if source.exists():
+                    if target.exists():
+                        raise FileExistsError(source)
+                    continue
+                target.rename(source)
+            except Exception:
+                rolled_back = False
+                log.exception("Restore rollback failed for %s, retaining %s", source, stage)
+        if not rolled_back:
+            return  # Keep the stage and any originals still in it.
+        moves.clear()
+        if reloading:
+            try:
+                gallery.reload()
+            except Exception:
+                log.exception("Could not reload the previous gallery after rollback")
+
+    try:
+        for sub in BACKUP_SUBDIRS:
+            (stage / sub).mkdir()
+        added = write_members(stage)
+
+        # reload() silently skips incomplete person directories.
+        for person in (stage / "persons").iterdir():
+            if not person.is_dir():
+                continue
+            for name in ("meta.json", "embeddings.npy"):
+                if not (person / name).is_file():
+                    raise HTTPException(400, f"Incomplete backup: missing persons/{person.name}/{name}")
+
+        with gallery._lock:
+            reloading = False
+            try:
+                switch()
+                reloading = True
+                gallery.reload()
+                count = len(gallery.persons())
+            except BaseException:
+                rollback(reloading)
+                raise
+            moves.clear()
+        return added, count
+    finally:
+        if not moves:
+            try:
+                shutil.rmtree(stage)
+            except Exception:
+                log.exception("Could not clean up restore directory %s", stage)
 
 
 def _frigate_url(cfg) -> str:
@@ -712,39 +790,39 @@ def build_app(cfg, engine, gallery, processor, data_dir: Path, static_dir: Path)
         raw = await file.read()
         try:
             tar = tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz")
-        except tarfile.TarError:
+        except (tarfile.TarError, EOFError):
             raise HTTPException(400, "Not a valid .tar.gz backup")
-        members = tar.getmembers()
-        # Sicherheit: keine absoluten Pfade / path traversal, nur persons/ und ignored/
-        for m in members:
-            norm = Path(m.name)
-            if m.name.startswith("/") or ".." in norm.parts or (norm.parts and norm.parts[0] not in ("persons", "ignored")):
-                raise HTTPException(400, f"Refusing unsafe path in archive: {m.name}")
-        if not merge:
-            for sub in ("persons", "ignored"):
-                d = data_dir / sub
-                if d.exists():
-                    for f in d.rglob("*"):
-                        if f.is_file():
-                            f.unlink()
-                    for f in sorted(d.rglob("*"), reverse=True):
-                        if f.is_dir():
-                            f.rmdir()
-        added = 0
-        for m in members:
-            if not m.isfile():
-                continue
-            target = data_dir / m.name
-            if merge and target.exists():
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with tar.extractfile(m) as src:
-                target.write_bytes(src.read())
-            added += 1
-        tar.close()
-        gallery.reload()
+        with tar:
+            members = tar.getmembers()
+            for m in members:
+                path = Path(m.name)
+                if (path.is_absolute() or ".." in path.parts
+                        or (path.parts and path.parts[0] not in BACKUP_SUBDIRS)
+                        or (m.isfile() and len(path.parts) < 2)):
+                    raise HTTPException(400, f"Refusing unsafe path in archive: {m.name}")
+
+            def write_members(root: Path) -> int:
+                added = 0
+                for m in members:
+                    target = root / m.name
+                    if m.isdir() and not merge:
+                        target.mkdir(parents=True, exist_ok=True)
+                    if not m.isfile() or (merge and target.exists()):
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with tar.extractfile(m) as src:
+                        target.write_bytes(src.read())
+                    added += 1
+                return added
+
+            if merge:
+                added = write_members(data_dir)
+                gallery.reload()
+                count = len(gallery.persons())
+            else:
+                added, count = _replace_gallery(data_dir, gallery, write_members)
         return {"restored_files": added, "mode": "merge" if merge else "replace",
-                "persons": len(gallery.persons())}
+                "persons": count}
 
     @app.get("/api/logs")
     def logs(limit: int = 300, level: str | None = None):
