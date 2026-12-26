@@ -182,6 +182,9 @@ class EventProcessor:
         self.history = None
         self._observation_keys: set[str] = set()
         self._last_label_mapping: list[dict] | None = None
+        self._label_mapping_lock = threading.Lock()
+        self._label_mapping_dirty = False
+        self._published_label_ids: set[str] = set()
         # This is the durable, privacy-minimal aggregate used by the HA overview.
         # It is keyed by the stable anonymous UUID, not by the latest camera event;
         # therefore a second camera or an out-of-order event cannot erase a person's
@@ -291,30 +294,56 @@ class EventProcessor:
         return str(aliases.get(label, label))
 
     def _label_mapping(self) -> list[dict]:
-        """Read the current UI gallery labels and map them to opaque UUIDs."""
-        try:
-            persons = self.gallery.persons()
-        except (AttributeError, TypeError):
-            return []
+        """Build a complete snapshot or fail without inferring any removals."""
+        from uuid import UUID
+
+        persons = self.gallery.persons()
+        if not isinstance(persons, dict):
+            raise ValueError("invalid gallery snapshot")
+        expected = len(persons)
         result = []
-        for entry in sorted(persons.values(), key=lambda value: value["name"].casefold()):
-            uuid = entry.get("person_uuid")
-            if not uuid:
-                continue
-            person = {"label": entry["name"],
-                      "alias": self._display_alias(entry["name"]),
+        seen = set()
+        for entry in persons.values():
+            name, uuid = entry["name"], entry["person_uuid"]
+            if not isinstance(name, str) or not name.strip() or not isinstance(uuid, str):
+                raise ValueError("invalid gallery label")
+            person_uuid = UUID(uuid)
+            if str(person_uuid) != uuid.lower() or person_uuid in seen:
+                raise ValueError("invalid or duplicate gallery UUID")
+            seen.add(person_uuid)
+            person = {"label": name,
+                      "alias": self._display_alias(name),
                       "anonymous_person_uuid": uuid}
             last_seen = self.last_seen_by_person.get(uuid, {}).get("last_seen")
             if last_seen is not None:
                 person["last_seen"] = last_seen
             result.append(person)
+        if len(result) != expected:
+            raise ValueError("incomplete gallery snapshot")
+        result.sort(key=lambda person: person["label"].casefold())
         return result
 
     def _publish_label_mapping(self) -> bool:
         """Publish the live UI-label/UUID mapping, without biometric payloads."""
-        mapping = self._label_mapping()
-        if mapping == self._last_label_mapping:
+        # Discovery, recognition and the finalizer can refresh concurrently.
+        # Let the next cycle retry instead of interleaving two retained batches.
+        if not self._label_mapping_lock.acquire(blocking=False):
+            return False
+        try:
+            return self._reconcile_label_mapping()
+        finally:
+            self._label_mapping_lock.release()
+
+    def _reconcile_label_mapping(self) -> bool:
+        try:
+            mapping = self._label_mapping()
+        except Exception:
+            log.error("could not read complete label mapping")
+            return False
+        if mapping == self._last_label_mapping and not self._label_mapping_dirty:
             return True
+        # A partial publish needs repair even if the gallery reverts to previous.
+        self._label_mapping_dirty = True
         conf = {
             "name": "FaceID UI label mapping",
             "unique_id": f"{self.prefix}_ui_label_mapping",
@@ -349,12 +378,26 @@ class EventProcessor:
                     f"homeassistant/sensor/{self.prefix}_label_{person_id}/config",
                     person_conf, retain=True):
                 return False
+            # Discovery may succeed even if the subsequent state update fails.
+            self._published_label_ids.add(person["anonymous_person_uuid"])
             if not self._publish_ha_topic(
                     f"{self.prefix}/label_mapping/{person_id}", person, retain=True):
                 return False
+        current_ids = {person["anonymous_person_uuid"] for person in mapping}
+        for uuid in sorted(self._published_label_ids - current_ids):
+            person_id = uuid.replace("-", "_")
+            if not self._publish_ha_topic(
+                    f"{self.prefix}/label_mapping/{person_id}", "", retain=True):
+                return False
+            if not self._publish_ha_topic(
+                    f"homeassistant/sensor/{self.prefix}_label_{person_id}/config",
+                    "", retain=True):
+                return False
+            self._published_label_ids.remove(uuid)
         # Update the cache only after every retained HA publish succeeded.  A
         # transient HA failure must be retried by the next finalizer cycle.
         self._last_label_mapping = mapping
+        self._label_mapping_dirty = False
         return True
 
     def _publish_ha_topic(self, topic: str, payload, *, retain: bool = False) -> bool:
