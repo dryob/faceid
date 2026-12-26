@@ -545,9 +545,26 @@ Settings changed here (thresholds + backup) are stored in `data/settings.json` a
 
 ## Home Assistant
 
-**Standalone:** the event contains only `anonymous_person_uuid`, `camera` and `last_seen`. It does not supply display names, scores, Frigate event IDs or zones. A retained UUID records the last observation and is not proof of current presence.
+### Standalone anonymous observations
 
-**Add-on event format:** the examples in this section use the add-on, not the root service.
+Append the [anonymous automation](docs/ha-automation-anonymous.yaml) to the list in
+`automations.yaml`. It accepts only JSON objects with `anonymous_person_uuid`, `camera`
+and `last_seen` (Unix seconds). The action builds a local `preview` from the camera and
+observation time and sends nothing. Keep the UUID and raw payload out of notifications.
+The standalone event has no display name, score, Frigate event ID or zones.
+
+Use the non-retained event topic for new observations. Both publishing paths default
+to `faceid/event`. For direct MQTT, set the trigger's `topic` to `<mqtt_prefix>/event`
+using `faceid.mqtt_prefix`. For HA forwarding, use `faceid.ha_event_topic` instead.
+Changing the prefix leaves that setting unchanged.
+
+With HA forwarding, the retained `<mqtt_prefix>/<camera>/recent` flag reports whether
+the camera saw **any** face within `recent_face_window` (`ON` or `OFF`). The retained
+`/person` and `/attributes` topics under the same camera keep the last observation
+even after `/recent` turns `OFF`. Neither state proves that a particular person is
+present now.
+
+### Packaged add-on named events
 
 Sensors appear automatically via MQTT discovery (`sensor.faceid_<camera>` for every
 camera in `discovery_cameras`). The state lists everyone recognized within
